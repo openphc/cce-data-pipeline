@@ -237,6 +237,8 @@ flowchart TD
 
 The daily-summary MVs in `schema/07` implement this: the `event_time`-derived MVs are keyed on `toDate(event_time)` with a 12-month rolling window (`now() - INTERVAL 12 MONTH`) and full-recompute refresh, and `scripts/validate-clickhouse.sh` enforces this contract.
 
+An inbound event is identified by the pair (`cloudevents_id`, `source`) — the collector and the matcher both deduplicate on it, and different sources reuse ids. Every join between `inbound_event_logs` and `matcher_event_logs` (schema/07, and the insights service) matches on both columns.
+
 | Domain | Key Metrics | Source → MV |
 |--------|-------------|-------------|
 | **Event Volume** | Events by resource type, facility, source, practitioner | `inbound_event_logs` → `mv_event_volume_hourly` (hourly buckets on `toStartOfHour(event_time)`); daily totals via `toDate(hour)` |
@@ -245,7 +247,8 @@ The daily-summary MVs in `schema/07` implement this: the `event_time`-derived MV
 | **Compliance** | Adherence rate, enrollment status, step metrics, deviation breakdown per protocol/day | `rollup_protocol_instance_current` + `rollup_step_current` (argMaxState, schema/06) → `mv_daily_compliance_kpis` (schema/07) |
 | **Facility Activity / Ranking** | Active/inactive facility counts, active facility rate, facility ranking | Computed **live** in the insights service — active-facility tiles read `mv_event_volume_hourly` (event_time-keyed); ranking from the enrolled-patient cohort + `inbound_event_logs`. (`mv_daily_facility_kpis` / `mv_daily_facility_activity_summary` were **removed** — no live reader.) |
 | **e-Buzima Adoption** | Actual vs expected patients per facility per day, adoption rate, reporting gap | `inbound_event_logs` (clinical footfall, `event_time`) + `facility` (CDC'd, schema/01) → `mv_daily_adoption_kpis` (schema/07) |
-| **Referrals** | Received by HIE (accepted `TRANSFER_ENCOUNTER` events; dev/demo fallback = accepted event that completed a Referral step) + compliant (matched to a Referral step) / non-compliant split, total + per facility (+ district), per clinical day | `inbound_event_logs` (referral marker) with a `matcher_event_logs` ⋈ `step_instances` match subquery for the compliant count (`event_time`-keyed) → `mv_daily_referral_kpis` (schema/07) |
+| **Event Processing** | Total / matched / zero-match / duplicate / pipeline loss, per clinical day × facility × source | `inbound_event_logs` ⟕ `matcher_event_logs` on (`cloudevents_id`, `source`) (`event_time`-keyed) → `mv_daily_event_kpis` (schema/07) |
+| **Referrals** | Received by HIE (accepted `TRANSFER_ENCOUNTER` events; dev/demo fallback = accepted event that completed a Referral step) + compliant (matched to a Referral step) / non-compliant split, total + per facility (+ district), per clinical day | `inbound_event_logs` (referral marker) with a `matcher_event_logs` ⋈ `step_instances` match subquery on (`cloudevents_id`, `source`) for the compliant count (`event_time`-keyed) → `mv_daily_referral_kpis` (schema/07) |
 | **Deviations** | Overdue/missed counts, trends, by protocol/patient | `deviations` (⋈ `step_instances` for the enrolment) → `mv_deviation_trends`, `mv_deviation_by_protocol`, `mv_deviation_by_patient`; daily header cards via `mv_daily_deviation_kpis` (schema/07, keyed on clinical occurrence day — the breached threshold from `step_sla_state_transitions`) |
 | **Ingestion Quality** | Acceptance rate, rejection reasons, source quality | `inbound_event_logs` → `mv_ingestion_quality` |
 | **Intelligence & Triggers** | Trigger volume by action type, destination, reason | `intelligence_event_logs` → `mv_intelligence_summary`, `mv_intelligence_by_patient/protocol` |
