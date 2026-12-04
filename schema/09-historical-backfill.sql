@@ -256,9 +256,9 @@ LEFT JOIN step_agg    sa ON ea.snapshot_date = sa.snapshot_date AND ea.protocol_
 -- 5. mv_daily_event_kpis — NO historical backfill needed.
 -- ============================================================
 -- Redesigned (schema/07) as a refreshable FULL-RECOMPUTE MV keyed on the CLINICAL event_time day ×
--- facility (inbound_event_logs ⋈ matcher_event_logs by cloudevents_id; pipeline_loss is the
--- non-negative anti-join). Not a now()/received_at cumulative snapshot. A re-snapshot restores the
--- stored event_time + cloudevents_id and the MV rebuilds every past day itself:
+-- facility × source (inbound_event_logs ⋈ matcher_event_logs on (cloudevents_id, source);
+-- pipeline_loss is the non-negative anti-join). Not a now()/received_at cumulative snapshot. A re-snapshot restores the
+-- stored event_time + cloudevents_id + source and the MV rebuilds every past day itself:
 --   SYSTEM REFRESH VIEW mv_daily_event_kpis_mv;
 -- (The old cumulative as-of-D reconstruction is gone — it targeted removed rate columns, lacked the
 --  facility dimension, and used the wrong received_at/cumulative model.)

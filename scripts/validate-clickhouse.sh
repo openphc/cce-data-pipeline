@@ -222,10 +222,27 @@ check_mv_def() {
     fi
 }
 
-check_mv_def "mv_daily_event_kpis_mv"     "now() - toIntervalMonth(12)" "toDate(iel.event_time)"
+# The event and referral MVs pair an inbound event with its matcher row on (cloudevents_id, source):
+# sources reuse ids, so the id alone pairs an event with another source's row. An old definition
+# still in place (07 not re-applied) fails these checks.
+check_mv_def "mv_daily_event_kpis_mv"     "now() - toIntervalMonth(12)" "toDate(iel.event_time)" \
+             "iel.source AS source" "(cel.source = iel.source)"
 check_mv_def "mv_daily_adoption_kpis_mv"  "now() - toIntervalMonth(12)" "toDate(iel.event_time)"
 check_mv_def "mv_daily_deviation_kpis_mv" "now() - toIntervalMonth(12)" "occurred_at"
-check_mv_def "mv_daily_referral_kpis_mv"  "now() - toIntervalMonth(12)" "toDate(iel.event_time)" "TRANSFER_ENCOUNTER"
+check_mv_def "mv_daily_referral_kpis_mv"  "now() - toIntervalMonth(12)" "toDate(iel.event_time)" "TRANSFER_ENCOUNTER" \
+             "(iel.cloudevents_id, iel.source) IN (SELECT cel.cloudevents_id, cel.source"
+
+# mv_daily_event_kpis is per day × facility × source; insights filters it by source.
+echo ""
+echo "--- mv_daily_event_kpis sort key ---"
+EVENT_KPIS_KEY=$(curl -sf --user "${CH_USER}:${CH_PASS}" -G "${CH_URL}/" \
+    --data-urlencode "query=SELECT sorting_key FROM system.tables WHERE database='cce_analytics' AND name='mv_daily_event_kpis'" 2>/dev/null || true)
+if [[ "$EVENT_KPIS_KEY" == "snapshot_date, facility_id, source" ]]; then
+    echo "  ✓ mv_daily_event_kpis ORDER BY (${EVENT_KPIS_KEY})"
+else
+    echo "  ✗ mv_daily_event_kpis ORDER BY is '${EVENT_KPIS_KEY}', want 'snapshot_date, facility_id, source' — re-apply schema/07-daily-summary-aggregates.sql"
+    MISSING=$((MISSING + 1))
+fi
 
 echo ""
 if [[ $MISSING -eq 0 ]]; then

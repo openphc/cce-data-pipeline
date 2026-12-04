@@ -27,6 +27,7 @@
 --
 --   mv_daily_event_kpis                → Events page header cards
 --                                        (total / matched / zero-match / duplicate / pipeline loss)
+--                                        per event_time day × facility × source
 --
 --   mv_daily_referral_kpis             → Dashboard "Referrals received by HIE" card (total + per-facility)
 --                                        accepted referral inbound events per event_time day × facility:
@@ -384,32 +385,61 @@ GROUP BY snapshot_date, protocol_definition_id, protocol_canonical, facility_id,
 
 
 -- ============================================================
--- 5. Event Processing KPIs  (per CLINICAL event_time day × facility)
+-- 5. Event Processing KPIs  (per CLINICAL event_time day × facility × source)
 -- ============================================================
 -- Covers: Events page header cards — total / matched / zero-match / duplicate / pipeline loss.
 -- Keyed on the inbound event's CLINICAL event_time day (same clock + same event set as the volume
 -- breakdowns in mv_event_volume_hourly), so every date-filtered card reconciles: Matched Rate =
 -- matched/total over the SAME events. The processing OUTCOME per event is joined from
--- matcher_event_logs by cloudevents_id (one outcome per event, latest wins).
+-- matcher_event_logs on (cloudevents_id, source) (one outcome per event, latest wins).
+--
+-- An event is the pair (cloudevents_id, source): the collector and the matcher both deduplicate on
+-- it, and different sources do reuse ids. Joined on the id alone, an event took the outcome of
+-- another source's event with the same id (a lost event looked processed, a matched one looked like
+-- a duplicate).
 --
 -- total_events        → inbound_event_logs ACCEPTED, event_time = day
 -- matched/zero/dup    → of those, the joined matcher processing_status
 -- pipeline_loss_count → accepted events with NO matcher row (LEFT-JOIN anti-match) — ALWAYS >= 0
 --                       (total = matched + zero_match + duplicate + pipeline_loss). Rates are
 --                       computed at query time (matched/total), so no rate columns stored here.
+-- source              → the CloudEvents source, so the cards follow the Events page source filter.
+--                       A reader that does not filter by source sums over it (same totals as when
+--                       the table had no source column).
+--
+-- UPGRADING an existing cce_analytics (created before the source column): nothing to run by hand.
+-- Re-applying this file (install.sh re-run / redeploy-clickhouse.sh) drops the refreshable view,
+-- adds the column and the sort key in place, and recreates the view, which refreshes at once. The
+-- view is a full recompute (REFRESH without APPEND): every refresh replaces the whole table from
+-- inbound_event_logs ⋈ matcher_event_logs, so no backfill is needed and nothing can be counted
+-- twice. Until that first refresh ends, rows written by the old view read source = ''.
 
 CREATE TABLE IF NOT EXISTS mv_daily_event_kpis
 (
     snapshot_date         Date,        -- clinical event_time day
     refreshed_at          DateTime64(3),
     facility_id           String,
+    source                String,      -- CloudEvents source of the inbound event
     total_events          UInt64,
     matched_count         UInt64,
     zero_match_count      UInt64,
     duplicate_count       UInt64,
     pipeline_loss_count   UInt64       -- accepted but never reached the matcher (>= 0)
 ) ENGINE = ReplacingMergeTree(refreshed_at)
-ORDER BY (snapshot_date, facility_id);
+ORDER BY (snapshot_date, facility_id, source);
+
+-- The view is dropped and recreated on every apply, so a changed SELECT always takes effect
+-- (CREATE ... IF NOT EXISTS alone would keep an old definition). Dropping it keeps the TO table and
+-- its rows; the new view refreshes as soon as it is created. It goes first, so the old SELECT does
+-- not refresh into the table while it is altered below.
+DROP VIEW IF EXISTS mv_daily_event_kpis_mv;
+
+-- In-place upgrade of a table created before the source column. A no-op on a table that has it
+-- (fresh install, or a second apply): the column exists and the sort key is unchanged. ClickHouse
+-- lets a sort key grow only by a column added in the same ALTER, hence one statement.
+ALTER TABLE mv_daily_event_kpis
+    ADD COLUMN IF NOT EXISTS source String AFTER facility_id,
+    MODIFY ORDER BY (snapshot_date, facility_id, source);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_daily_event_kpis_mv
 REFRESH EVERY 30 SECOND
@@ -419,6 +449,7 @@ SELECT
     toDate(iel.event_time)                                                         AS snapshot_date,
     now64(3)                                                                       AS refreshed_at,
     iel.facility_id                                                                AS facility_id,
+    iel.source                                                                     AS source,
     count()                                                                        AS total_events,
     countIf(cel.processing_status = 'MATCHED')                                     AS matched_count,
     countIf(cel.processing_status = 'ZERO_MATCH')                                  AS zero_match_count,
@@ -426,14 +457,14 @@ SELECT
     countIf(cel.processing_status NOT IN ('MATCHED', 'ZERO_MATCH', 'DUPLICATE'))   AS pipeline_loss_count
 FROM cce_analytics.inbound_event_logs AS iel FINAL
 LEFT JOIN (
-    -- one processing outcome per event (dedup by cloudevents_id; latest received wins)
-    SELECT cloudevents_id, argMax(processing_status, received_at) AS processing_status
+    -- one processing outcome per event (dedup by (cloudevents_id, source); latest received wins)
+    SELECT cloudevents_id, source, argMax(processing_status, received_at) AS processing_status
     FROM cce_analytics.matcher_event_logs FINAL
-    GROUP BY cloudevents_id
-) AS cel ON cel.cloudevents_id = iel.cloudevents_id
+    GROUP BY cloudevents_id, source
+) AS cel ON cel.cloudevents_id = iel.cloudevents_id AND cel.source = iel.source
 WHERE iel.status = 'ACCEPTED' AND iel.event_time IS NOT NULL
   AND iel.event_time >= (now() - INTERVAL 12 MONTH)   -- rolling window, caps refresh cost
-GROUP BY snapshot_date, iel.facility_id;
+GROUP BY snapshot_date, iel.facility_id, iel.source;
 
 
 -- ============================================================
@@ -529,7 +560,9 @@ GROUP BY snapshot_date, fr.facility_id, fr.expected_patients_per_day;
 --   (B) DEV/DEMO (ANC protocol) — the referral there is a ServiceRequest with NO code/category/
 --       marker in its payload; the ONLY reliable referral signal is that it COMPLETED a Referral
 --       step. So for environments without TRANSFER_ENCOUNTER we fall back to the matcher's match:
---       accepted events whose cloudevents_id completed a step with action_id ^(.+-referral|referral)$.
+--       accepted events whose matcher row completed a step with action_id ^(.+-referral|referral)$.
+--       The inbound event and the matcher row are paired on (cloudevents_id, source), the pair that
+--       identifies an event: on the id alone, another source's event that reused the id counted too.
 --
 -- WHY BOTH (not just A): A is clean and lag-free for prod but invisible in demo (demo has no
 -- TRANSFER_ENCOUNTER); B keeps dev/demo dashboards populated. The two branches are an OR over the
@@ -555,6 +588,10 @@ CREATE TABLE IF NOT EXISTS mv_daily_referral_kpis
 ) ENGINE = ReplacingMergeTree(refreshed_at)
 ORDER BY (snapshot_date, facility_id);
 
+-- Dropped and recreated on every apply so a changed SELECT takes effect (see section 5). The table
+-- is not touched; the view is a full recompute and refreshes as soon as it is created.
+DROP VIEW IF EXISTS mv_daily_referral_kpis_mv;
+
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_daily_referral_kpis_mv
 REFRESH EVERY 30 SECOND
 TO mv_daily_referral_kpis
@@ -565,8 +602,8 @@ SELECT
     iel.facility_id          AS facility_id,
     count()                  AS referral_count,
     -- "compliant": the accepted referral event was matched to (completed) a Referral step
-    countIf(iel.cloudevents_id IN (
-               SELECT cel.cloudevents_id
+    countIf((iel.cloudevents_id, iel.source) IN (
+               SELECT cel.cloudevents_id, cel.source
                FROM cce_analytics.matcher_event_logs AS cel FINAL
                JOIN cce_analytics.step_instances AS si FINAL ON si.matched_event_id = cel.id
                WHERE match(si.action_id, '^(.+-referral|referral)$'))) AS matched_count
@@ -582,8 +619,8 @@ WHERE iel.status = 'ACCEPTED' AND iel.event_time IS NOT NULL
                        JSONExtractArrayRaw(t, 'coding')),
                JSONExtractArrayRaw(JSONExtractRaw(iel.raw_payload, 'data'), 'type')))
         -- (B) DEV/DEMO fallback: accepted event that completed a Referral step
-        OR iel.cloudevents_id IN (
-               SELECT cel.cloudevents_id
+        OR (iel.cloudevents_id, iel.source) IN (
+               SELECT cel.cloudevents_id, cel.source
                FROM cce_analytics.matcher_event_logs AS cel FINAL
                JOIN cce_analytics.step_instances AS si FINAL ON si.matched_event_id = cel.id
                WHERE match(si.action_id, '^(.+-referral|referral)$'))
@@ -666,8 +703,11 @@ GROUP BY snapshot_date, iel.facility_id;
 --   WHERE snapshot_date = today();
 --   -- omit snapshot_date filter to get all-time totals
 --
--- EVENTS PAGE — header cards (today's refresh):
---   SELECT total_events, matched_rate_pct, zero_match_rate_pct, pipeline_loss_count
+-- EVENTS PAGE — header cards for a clinical date range (source and facility optional; sum over
+-- the rest — rows are per day × facility × source):
+--   SELECT sum(total_events), sum(matched_count), sum(zero_match_count), sum(duplicate_count),
+--          sum(pipeline_loss_count),
+--          round(sum(matched_count) / nullIf(sum(total_events), 0) * 100, 1) AS matched_rate_pct
 --   FROM mv_daily_event_kpis FINAL
---   WHERE snapshot_date = today()
---   LIMIT 1;
+--   WHERE snapshot_date BETWEEN :from AND :to
+--     AND (:source = '' OR source = :source);

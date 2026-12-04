@@ -200,7 +200,7 @@ $CH < schema/04-create-indexes.sql
 $CH < schema/05-create-dictionary.sql
 $CH < schema/06-current-state-rollups.sql  # argMaxState current-state rollups (recommended)
 $CH < schema/08-reference-tables.sql          # documentation-only: facility is now CDC'd (table in schema/01, consumer MV in schema/02) — no SQL executed
-$CH < schema/07-daily-summary-aggregates.sql  # 5 refreshable daily-summary MVs: compliance, event, deviation, adoption, referral (CH 24.3+)
+$CH < schema/07-daily-summary-aggregates.sql  # 5 refreshable daily-summary MVs: compliance, event, deviation, adoption, referral (CH 24.3+); also upgrades an older event/referral MV in place
 # NOTE: schema/09-historical-backfill.sql is intentionally NOT applied here. It is a manual,
 #       parameterised (--param_from_date/--param_to_date) reconstruction of past daily-MV rows,
 #       run ONLY after a full re-snapshot. See deploy-scripts docs/state-history-deployment.md (Step 6).
@@ -220,6 +220,29 @@ $CH < schema/07-daily-summary-aggregates.sql  # 5 refreshable daily-summary MVs:
 >    list now has `public.step_group_instance`.
 >
 > No re-snapshot is needed. The new table is empty until a protocol with groups is loaded.
+
+> **Upgrading an existing install to the per-source event KPIs.** `mv_daily_event_kpis` gained a
+> `source` column (rows are per clinical day × facility × source), and it and
+> `mv_daily_referral_kpis` now pair inbound events with matcher rows on (`cloudevents_id`, `source`)
+> instead of the id alone. There is no separate upgrade file: re-applying
+> `schema/07-daily-summary-aggregates.sql` (the one-click `install.sh` re-run, or
+> `redeploy-clickhouse.sh <env>`, both apply it) upgrades in place. It
+> 1. drops `mv_daily_event_kpis_mv` and `mv_daily_referral_kpis_mv` (their tables and rows stay),
+> 2. adds `source` to `mv_daily_event_kpis` and appends it to the sort key — one
+>    `ALTER ... ADD COLUMN IF NOT EXISTS ..., MODIFY ORDER BY ...`, a metadata-only change that is a
+>    no-op when the column is already there,
+> 3. recreates both views, which refresh at once.
+>
+> Both views are full recomputes over the 12-month window (`REFRESH` without `APPEND`): each refresh
+> replaces the whole table from `inbound_event_logs` and `matcher_event_logs`, so no backfill is run
+> and nothing is counted twice. Until the first refresh ends (one refresh cycle; seconds on most
+> servers), the rows written by the old view read `source = ''`. Both views are dropped and
+> recreated on every apply, which costs one extra refresh. `scripts/validate-clickhouse.sh` fails
+> while the old definitions are still in place.
+>
+> Deploy this before an insights build that reads `mv_daily_event_kpis.source`. Summed over
+> `source`, the table gives the same totals as before, apart from events that another source's id
+> had paired with the wrong matcher row; a reader that does not filter by source needs no change.
 
 > **Why current-state rollups (schema/06), not projections/count-MVs/refreshable MVs?**
 > Projections are skipped under `FINAL` (analytics reads use `FINAL`); count-based
